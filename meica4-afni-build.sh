@@ -1,8 +1,51 @@
 #!/usr/bin/env bash
+
+# ==============================================================================
+# ME-ICA 4 AFNI Runtime Builder
+# ==============================================================================
+#
+# Build script for the ME-ICA 4 distributed AFNI runtime.
+#
+# This script builds a self-contained Linux x86_64 runtime environment for
+# ME-ICA 4, including the AFNI command-line tools required by the ME-ICA
+# preprocessing and decomposition workflow, selected AFNI standard-space
+# templates, autoboxed template targets for functional image alignment, and
+# selected user-facing utilities such as dcm2niix. The resulting runtime is
+# intended to be invoked internally by meica.py and by generated *meica**.sh
+# execution scripts, so that ME-ICA processing uses a known, distributed AFNI
+# toolchain without modifying or depending on the user's system AFNI
+# installation.
+#
+# The build strategy emphasizes portability and reproducibility:
+#
+# - builds against a manylinux2014-compatible Linux base;
+# - statically links sensitive compiler/runtime dependencies where practical,
+# including OpenMP/libgomp;
+# - bundles non-core runtime libraries required by AFNI/SUMA tools;
+# - leaves the host system responsible for the core Linux/glibc ABI;
+# - uses RPATH-based library resolution rather than global LD_LIBRARY_PATH;
+# - packages AFNI template assets and autoboxed variants into the runtime;
+# - separates user-facing utilities from the internal AFNI runtime binaries.
+#
+# Copyright (c) 2026 EyeThree, Inc.
+# Developer: Prantik Kundu, PhD
+#
+# Please cite:
+#
+# MEICA4: Quantitative Precision Functional Mapping:
+# Stable high-dimensional fMRI decomposition and artifact-resolved denoising
+# of multi-echo fMRI
+#
+# Prantik Kundu & R. Nathan Spreng
+# Whitepaper: 10.17605/OSF.IO/DN9BM
+# ==============================================================================
+
+
 set -euo pipefail
 
 IMAGE="${IMAGE:-quay.io/pypa/manylinux2014_x86_64}"
 AFNI_BRANCH="${AFNI_BRANCH:-master}"
+DCM2NIIX_REF="${DCM2NIIX_REF:-v1.0.20250505}"
 ROOT="${ROOT:-$PWD/meica-afni-build}"
 CID="${CID:-meica-afni-build-$$}"
 
@@ -13,6 +56,7 @@ cat > "$ROOT/run_inside.sh" <<'INNER'
 set -euo pipefail
 
 export AFNI_BRANCH="${AFNI_BRANCH:-master}"
+export DCM2NIIX_REF="${DCM2NIIX_REF:-v1.0.20250505}"
 export WORK=/work
 export PREFIX=/work/static-deps
 export AFNI_SRC=/work/src/afni
@@ -21,7 +65,7 @@ export MARKERS=/work/.done
 export SCRIPTS=/work/scripts
 export LOGS=/work/logs
 
-mkdir -p "$PREFIX" "$AFNI_OUT/bin" "$AFNI_OUT/lib" "$AFNI_OUT/audit" \
+mkdir -p "$PREFIX" "$AFNI_OUT/bin" "$AFNI_OUT/utils" "$AFNI_OUT/lib" "$AFNI_OUT/audit" \
          "$MARKERS" "$SCRIPTS" "$LOGS" /work/src /work/runtime
 
 run_stage() {
@@ -209,7 +253,7 @@ cat >> Makefile <<EOF_MAKE
 # ---- ME-ICA runtime build overrides ----
 # Policy:
 #   - Compile with OpenMP where AFNI wants it.
-#   - Avoid shipping dynamic libgomp.so.1.
+#   - Do not ship dynamic libgomp.so.1.
 #   - Inject static libgomp.a into AFNI link lines so GCC's later dynamic
 #     -lgomp from -fopenmp is dropped by --as-needed once symbols are resolved.
 #   - Leave glibc/core ABI to host.
@@ -395,14 +439,14 @@ done < /work/meica_afni_bins.txt
 
 echo "==== post-core-build dynamic libgomp scan, source tree ===="
 : > "$AFNI_OUT/audit/source_tree_dynamic_libgomp_after_05.txt"
-for f in $(find "$AFNI_SRC/src" -maxdepth 2 -type f -perm /111 2>/dev/null); do
+while IFS= read -r f; do
   if file "$f" | grep -q ELF; then
     if readelf -d "$f" 2>/dev/null | grep -q 'libgomp'; then
       echo "$f" | tee -a "$AFNI_OUT/audit/source_tree_dynamic_libgomp_after_05.txt"
       readelf -d "$f" | grep libgomp | tee -a "$AFNI_OUT/audit/source_tree_dynamic_libgomp_after_05.txt"
     fi
   fi
-done
+done < <(find "$AFNI_SRC/src" -maxdepth 2 -type f -perm /111 2>/dev/null)
 EOF
 
 cat > "$SCRIPTS/06_suma_preflight.sh" <<'EOF'
@@ -488,7 +532,6 @@ build_3dDespike_static_gomp() {
 
   "$CC_BIN" $COMMON_DEF -c 3dDespike.c $COMMON_INC -o 3dDespike.o
 
-  # Link WITHOUT -fopenmp, satisfying OpenMP symbols explicitly with static libgomp.a.
   "$CC_BIN" -O2 -m64 -fPIC \
     -o 3dDespike 3dDespike.o \
     -static-libgcc -static-libgfortran \
@@ -525,14 +568,14 @@ build_3dDespike_static_gomp
 
 echo "==== dynamic libgomp scan after targeted 3dDespike rebuild ===="
 : > "$AFNI_OUT/audit/source_tree_dynamic_libgomp_after_07.txt"
-for f in $(find "$AFNI_SRC/src" -maxdepth 2 -type f -perm /111 2>/dev/null); do
+while IFS= read -r f; do
   if file "$f" | grep -q ELF; then
     if readelf -d "$f" 2>/dev/null | grep -q 'libgomp'; then
       echo "$f" | tee -a "$AFNI_OUT/audit/source_tree_dynamic_libgomp_after_07.txt"
       readelf -d "$f" | grep libgomp | tee -a "$AFNI_OUT/audit/source_tree_dynamic_libgomp_after_07.txt"
     fi
   fi
-done
+done < <(find "$AFNI_SRC/src" -maxdepth 2 -type f -perm /111 2>/dev/null)
 
 echo "==== X11 / Xt header preflight for adwarp ===="
 test -f /usr/include/X11/Intrinsic.h
@@ -835,7 +878,7 @@ set -euo pipefail
 cd "$AFNI_SRC/src"
 
 rm -rf "$AFNI_OUT"
-mkdir -p "$AFNI_OUT/bin" "$AFNI_OUT/lib" "$AFNI_OUT/lib/dri" "$AFNI_OUT/audit"
+mkdir -p "$AFNI_OUT/bin" "$AFNI_OUT/utils" "$AFNI_OUT/lib" "$AFNI_OUT/lib/dri" "$AFNI_OUT/audit"
 
 cat > /work/package_bins.txt <<'EOF_BINS'
 3dinfo
@@ -907,7 +950,91 @@ do
   [ -n "$f" ] && cp -avL "$f" "$AFNI_OUT/bin/" || true
 done
 
-find "$AFNI_OUT/bin" -type f -exec sh -c \
+
+echo "==== build and package upstream dcm2niix from source ===="
+
+build_dcm2niix_from_source() {
+  local ref="${DCM2NIIX_REF:-v1.0.20250505}"
+  local tmp="/work/dcm2niix_srcbuild"
+  local tarball="$tmp/dcm2niix-${ref}.tar.gz"
+  local srcdir
+  local exe
+
+  rm -rf "$tmp"
+  mkdir -p "$tmp" "$AFNI_OUT/utils"
+
+  echo "dcm2niix ref: $ref"
+  echo "$ref" > "$AFNI_OUT/audit/dcm2niix_ref.txt"
+
+  curl -L --fail --retry 3 --retry-delay 2 \
+    "https://github.com/rordenlab/dcm2niix/archive/refs/tags/${ref}.tar.gz" \
+    -o "$tarball" || {
+      echo "ERROR: could not download dcm2niix source tarball for ref $ref"
+      echo "Tried: https://github.com/rordenlab/dcm2niix/archive/refs/tags/${ref}.tar.gz"
+      exit 1
+    }
+
+  tar -xzf "$tarball" -C "$tmp"
+
+  srcdir="$(find "$tmp" -maxdepth 1 -type d -name 'dcm2niix-*' | head -1 || true)"
+  if [ -z "$srcdir" ] || [ ! -d "$srcdir" ]; then
+    echo "ERROR: dcm2niix source directory not found after extraction"
+    find "$tmp" -maxdepth 2 -type d -print
+    exit 1
+  fi
+
+  # Recent CMake releases removed compatibility with very old cmake_minimum_required()
+  # declarations. The dcm2niix build uses nested CMake configure steps, so passing
+  # -DCMAKE_POLICY_VERSION_MINIMUM only to the top-level configure is not enough.
+  # Patch the vendored CMake helper files in the extracted source before configure.
+  find "$srcdir" -type f \( -name 'ucm.cmake' -o -name 'CMakeLists.txt' \) -print0 \
+    | xargs -0 sed -i -E \
+      's/cmake_minimum_required\([[:space:]]*VERSION[[:space:]]+[0-9]+(\.[0-9]+)*[[:space:]]*\)/cmake_minimum_required(VERSION 3.5)/g'
+
+  echo "==== dcm2niix cmake_minimum_required audit ====" \
+    | tee "$AFNI_OUT/audit/dcm2niix_cmake_policy_patch.txt"
+  grep -R "cmake_minimum_required" "$srcdir" \
+    | tee -a "$AFNI_OUT/audit/dcm2niix_cmake_policy_patch.txt" || true
+
+  rm -rf "$tmp/build" "$tmp/install"
+  mkdir -p "$tmp/build" "$tmp/install"
+
+  # dcm2niix is intentionally built as a standalone user utility and folded into
+  # runtime/utils, not runtime/bin. activate_meica may expose runtime/utils to the
+  # user's PATH, while AFNI runtime/bin remains scoped to meica.py / _meica_*.sh.
+  cmake -S "$srcdir" -B "$tmp/build" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$tmp/install" \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DZLIB_IMPLEMENTATION=Cloudflare \
+    -DUSE_OPENJPEG=OFF
+
+  cmake --build "$tmp/build" --parallel "$(nproc)"
+
+  exe="$(find "$tmp/build" "$tmp/install" -type f -name dcm2niix -perm /111 2>/dev/null | head -1 || true)"
+  if [ -z "$exe" ]; then
+    echo "ERROR: dcm2niix executable not produced"
+    find "$tmp" -maxdepth 5 -type f -name '*dcm2niix*' -print
+    exit 1
+  fi
+
+  cp -avL "$exe" "$AFNI_OUT/utils/dcm2niix"
+  chmod +x "$AFNI_OUT/utils/dcm2niix"
+
+  "$AFNI_OUT/utils/dcm2niix" -h >/tmp/dcm2niix_help.txt 2>&1 || {
+    echo "ERROR: dcm2niix smoke test failed"
+    cat /tmp/dcm2niix_help.txt || true
+    exit 1
+  }
+
+  "$AFNI_OUT/utils/dcm2niix" -h 2>&1 | head -40 > "$AFNI_OUT/audit/dcm2niix_help.txt" || true
+  sha256sum "$AFNI_OUT/utils/dcm2niix" > "$AFNI_OUT/audit/dcm2niix_sha256sum.txt"
+  file "$AFNI_OUT/utils/dcm2niix" > "$AFNI_OUT/audit/dcm2niix_file.txt"
+}
+
+build_dcm2niix_from_source
+
+find "$AFNI_OUT/bin" "$AFNI_OUT/utils" -type f -exec sh -c \
   'file "$1" | grep -q ELF && strip "$1" || true' sh {} \;
 
 echo "==== recursive dependency bundling ===="
@@ -969,7 +1096,7 @@ scan_elf_deps_once() {
       done
 }
 
-for f in "$AFNI_OUT/bin/"*; do
+for f in "$AFNI_OUT/bin/"* "$AFNI_OUT/utils/"*; do
   [ -e "$f" ] || continue
   scan_elf_deps_once "$f"
 done
@@ -1034,7 +1161,8 @@ fi
 
 echo "==== set rpaths without requiring global LD_LIBRARY_PATH ===="
 
-for f in "$AFNI_OUT/bin/"*; do
+for f in "$AFNI_OUT/bin/"* "$AFNI_OUT/utils/"*; do
+  [ -e "$f" ] || continue
   if file "$f" | grep -q ELF; then
     patchelf --force-rpath --set-rpath "\$ORIGIN/../lib" "$f" || true
   fi
@@ -1059,6 +1187,7 @@ cat > "$AFNI_OUT/activate_meica_afni" <<'EOF_WRAP'
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HERE/bin:$PATH"
 export AFNI_PLUGINPATH="$HERE/bin"
+export AFNI_ATLAS_PATH="$HERE/bin:${AFNI_ATLAS_PATH:-}"
 export AFNI_NOMOTD=YES
 
 # Use bundled Mesa software rasterizer only.
@@ -1070,6 +1199,193 @@ export LIBGL_ALWAYS_SOFTWARE=1
 # export LD_LIBRARY_PATH="$HERE/lib:${LD_LIBRARY_PATH:-}"
 EOF_WRAP
 chmod +x "$AFNI_OUT/activate_meica_afni"
+
+echo "==== download and package AFNI standard templates ===="
+
+TEMPLATE_TMP="/work/template_fetch"
+rm -rf "$TEMPLATE_TMP"
+mkdir -p "$TEMPLATE_TMP"
+
+TEMPLATE_URLS=(
+  "https://afni.nimh.nih.gov/pub/dist/tgz/atlases_latest.tgz"
+  "https://afni.nimh.nih.gov/pub/dist/tgz/suma_MNI152_2009.tgz"
+  "https://afni.nimh.nih.gov/pub/dist/tgz/suma_MNI_N27.tgz"
+  "https://afni.nimh.nih.gov/pub/dist/tgz/suma_TT_N27.tgz"
+  "https://afni.nimh.nih.gov/pub/dist/tgz/linux_openmp_64.tgz"
+)
+
+download_and_extract_templates() {
+  local url="$1"
+  local archive
+  local outdir
+  archive="$TEMPLATE_TMP/$(basename "$url")"
+  outdir="$TEMPLATE_TMP/extract_$(basename "$url" | tr '.-' '__')"
+
+  echo "---- trying template source: $url ----"
+
+  if ! curl -L --fail --retry 3 --retry-delay 2 "$url" -o "$archive"; then
+    echo "WARNING: could not download $url"
+    return 0
+  fi
+
+  mkdir -p "$outdir"
+
+  if tar -tzf "$archive" >/dev/null 2>&1; then
+    tar -xzf "$archive" -C "$outdir" || true
+  else
+    echo "WARNING: downloaded file is not a readable tgz: $archive"
+  fi
+}
+
+for url in "${TEMPLATE_URLS[@]}"; do
+  download_and_extract_templates "$url"
+done
+
+find_template_file() {
+  local name="$1"
+  find "$TEMPLATE_TMP" -type f -name "$name" | head -1 || true
+}
+
+copy_if_found() {
+  local src="$1"
+  local dst="$2"
+
+  if [ -n "$src" ] && [ -f "$src" ]; then
+    echo "Copying template asset:"
+    echo "  $src"
+    echo "  -> $dst"
+    cp -avL "$src" "$dst"
+    return 0
+  fi
+
+  return 1
+}
+
+copy_afni_dataset_prefix() {
+  local prefix="$1"
+  local copied=0
+  local f
+
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    cp -avL "$f" "$AFNI_OUT/bin/"
+    copied=1
+  done < <(
+    find "$TEMPLATE_TMP" -type f \( \
+      -name "${prefix}+tlrc.HEAD" \
+      -o -name "${prefix}+tlrc.BRIK" \
+      -o -name "${prefix}+tlrc.BRIK.gz" \
+      -o -name "${prefix}.nii" \
+      -o -name "${prefix}.nii.gz" \
+    \) | sort
+  )
+
+  if [ "$copied" = "0" ]; then
+    echo "WARNING: could not find AFNI dataset/template prefix: $prefix"
+    return 1
+  fi
+
+  return 0
+}
+
+copy_afni_dataset_prefix "TT_N27" || true
+copy_afni_dataset_prefix "MNI_caez_N27" || true
+
+MNI152_SRC="$(find_template_file MNI152_2009_template.nii.gz)"
+copy_if_found "$MNI152_SRC" "$AFNI_OUT/bin/MNI152_2009_template.nii.gz" || {
+  echo "WARNING: could not find MNI152_2009_template.nii.gz"
+}
+
+echo "==== verify required template assets ===="
+
+: > "$AFNI_OUT/audit/template_missing.txt"
+
+if [ ! -f "$AFNI_OUT/bin/MNI152_2009_template.nii.gz" ]; then
+  echo "MNI152_2009_template.nii.gz" | tee -a "$AFNI_OUT/audit/template_missing.txt"
+fi
+
+if [ ! -f "$AFNI_OUT/bin/TT_N27+tlrc.HEAD" ] && [ ! -f "$AFNI_OUT/bin/TT_N27.nii.gz" ]; then
+  echo "TT_N27" | tee -a "$AFNI_OUT/audit/template_missing.txt"
+fi
+
+if [ ! -f "$AFNI_OUT/bin/MNI_caez_N27+tlrc.HEAD" ] && [ ! -f "$AFNI_OUT/bin/MNI_caez_N27.nii.gz" ]; then
+  echo "MNI_caez_N27" | tee -a "$AFNI_OUT/audit/template_missing.txt"
+fi
+
+if [ -s "$AFNI_OUT/audit/template_missing.txt" ]; then
+  echo "ERROR: required template assets missing:"
+  cat "$AFNI_OUT/audit/template_missing.txt"
+  exit 1
+fi
+
+echo "==== generate autoboxed template targets ===="
+
+make_autoboxed_template() {
+  local input="$1"
+  local output="$2"
+
+  echo "Autoboxing template:"
+  echo "  input:  $input"
+  echo "  output: $output"
+
+  (
+    cd "$AFNI_OUT/bin"
+
+    env -u LD_LIBRARY_PATH \
+      LIBGL_DRIVERS_PATH="$AFNI_OUT/lib/dri" \
+      MESA_LOADER_DRIVER_OVERRIDE=swrast \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      ./3dAutobox -overwrite -prefix "$output" "$input"
+  )
+
+  test -f "$AFNI_OUT/bin/$output"
+
+  env -u LD_LIBRARY_PATH \
+    "$AFNI_OUT/bin/3dinfo" "$AFNI_OUT/bin/$output" >/dev/null
+}
+
+make_autoboxed_template \
+  "MNI152_2009_template.nii.gz" \
+  "MNI152_2009_template_ab.nii.gz"
+
+if [ -f "$AFNI_OUT/bin/TT_N27+tlrc.HEAD" ]; then
+  make_autoboxed_template \
+    "TT_N27+tlrc" \
+    "TT_N27_ab.nii.gz"
+else
+  make_autoboxed_template \
+    "TT_N27.nii.gz" \
+    "TT_N27_ab.nii.gz"
+fi
+
+if [ -f "$AFNI_OUT/bin/MNI_caez_N27+tlrc.HEAD" ]; then
+  make_autoboxed_template \
+    "MNI_caez_N27+tlrc" \
+    "MNI_caez_N27_ab.nii.gz"
+else
+  make_autoboxed_template \
+    "MNI_caez_N27.nii.gz" \
+    "MNI_caez_N27_ab.nii.gz"
+fi
+
+echo "==== template package audit ===="
+
+: > "$AFNI_OUT/audit/template_manifest.txt"
+
+for f in \
+  "$AFNI_OUT/bin/TT_N27"* \
+  "$AFNI_OUT/bin/MNI_caez_N27"* \
+  "$AFNI_OUT/bin/MNI152_2009_template"*
+do
+  [ -e "$f" ] || continue
+  ls -lh "$f" | tee -a "$AFNI_OUT/audit/template_manifest.txt"
+done
+
+sha256sum \
+  "$AFNI_OUT/bin/TT_N27"* \
+  "$AFNI_OUT/bin/MNI_caez_N27"* \
+  "$AFNI_OUT/bin/MNI152_2009_template"* \
+  > "$AFNI_OUT/audit/template_sha256sums.txt" 2>/dev/null || true
 
 echo "==== dangling symlink audit ===="
 
@@ -1084,7 +1400,7 @@ fi
 
 : > "$AFNI_OUT/audit/ldd_all_post_bundle.txt"
 
-for f in "$AFNI_OUT/bin/"* "$AFNI_OUT/lib/"*.so* "$AFNI_OUT/lib/dri/"*.so; do
+for f in "$AFNI_OUT/bin/"* "$AFNI_OUT/utils/"* "$AFNI_OUT/lib/"*.so* "$AFNI_OUT/lib/dri/"*.so; do
   [ -e "$f" ] || continue
   if file "$f" | grep -q ELF; then
     echo "---- $f ----" >> "$AFNI_OUT/audit/ldd_all_post_bundle.txt"
@@ -1112,7 +1428,7 @@ echo "==== dynamic libgomp dependency audit: hard fail ===="
 
 : > "$AFNI_OUT/audit/dynamic_libgomp_users.txt"
 
-for f in "$AFNI_OUT/bin/"*; do
+for f in "$AFNI_OUT/bin/"* "$AFNI_OUT/utils/"*; do
   [ -e "$f" ] || continue
   if file "$f" | grep -q ELF; then
     if readelf -d "$f" 2>/dev/null | grep -q 'libgomp'; then
@@ -1174,11 +1490,14 @@ audit_one_binary_resolution() {
       done
 }
 
-for b in 3dSkullStrip 3dSeg adwarp 3dDespike; do
+for b in 3dSkullStrip 3dSeg adwarp 3dDespike 3dAutobox; do
   if [ -x "$AFNI_OUT/bin/$b" ]; then
     audit_one_binary_resolution "$AFNI_OUT/bin/$b"
   fi
 done
+if [ -x "$AFNI_OUT/utils/dcm2niix" ]; then
+  audit_one_binary_resolution "$AFNI_OUT/utils/dcm2niix"
+fi
 
 if [ -s "$AFNI_OUT/audit/runtime_resolution_failures.txt" ]; then
   echo "ERROR: non-core libraries are resolving to host system paths:"
@@ -1191,7 +1510,7 @@ echo "==== explicit loader smoke tests ===="
 : > "$AFNI_OUT/audit/smoke_tests.txt"
 : > "$AFNI_OUT/audit/smoke_failures.txt"
 
-for b in adwarp 3dSkullStrip 3dSeg 3dDespike; do
+for b in adwarp 3dSkullStrip 3dSeg 3dDespike 3dAutobox 3dinfo; do
   if [ -x "$AFNI_OUT/bin/$b" ]; then
     echo "---- $b -help ----" >> "$AFNI_OUT/audit/smoke_tests.txt"
     if ! env -u LD_LIBRARY_PATH \
@@ -1204,6 +1523,12 @@ for b in adwarp 3dSkullStrip 3dSeg 3dDespike; do
     fi
   fi
 done
+if [ -x "$AFNI_OUT/utils/dcm2niix" ]; then
+  echo "---- dcm2niix -h ----" >> "$AFNI_OUT/audit/smoke_tests.txt"
+  if ! env -u LD_LIBRARY_PATH "$AFNI_OUT/utils/dcm2niix" -h >> "$AFNI_OUT/audit/smoke_tests.txt" 2>&1; then
+    echo "dcm2niix" | tee -a "$AFNI_OUT/audit/smoke_failures.txt"
+  fi
+fi
 
 if [ -s "$AFNI_OUT/audit/smoke_failures.txt" ]; then
   echo "ERROR: explicit smoke test failures:"
@@ -1216,7 +1541,7 @@ echo "==== broader packaged ELF loader smoke test, warning-only ===="
 : > "$AFNI_OUT/audit/loader_smoke_all.txt"
 : > "$AFNI_OUT/audit/loader_smoke_failures.txt"
 
-for f in "$AFNI_OUT/bin/"*; do
+for f in "$AFNI_OUT/bin/"* "$AFNI_OUT/utils/"*; do
   [ -e "$f" ] || continue
 
   if ! file "$f" | grep -q ELF; then
@@ -1249,6 +1574,12 @@ echo
 echo "==== package audit summary ===="
 echo "Missing bins:"
 cat "$AFNI_OUT/audit/missing_bins.txt" || true
+echo
+echo "Template manifest:"
+cat "$AFNI_OUT/audit/template_manifest.txt" || true
+echo
+echo "Template missing:"
+cat "$AFNI_OUT/audit/template_missing.txt" || true
 echo
 echo "Not found libraries:"
 cat "$AFNI_OUT/audit/not_found.txt" || true
@@ -1305,6 +1636,7 @@ docker run \
   --security-opt apparmor=unconfined \
   -v "$ROOT:/work" \
   -e AFNI_BRANCH="$AFNI_BRANCH" \
+  -e DCM2NIIX_REF="$DCM2NIIX_REF" \
   "$IMAGE" \
   bash /work/run_inside.sh
 
@@ -1320,10 +1652,6 @@ echo
 echo "Useful reruns:"
 echo "  rerun Makefile + AFNI bins + targeted fixes + SUMA + package:"
 echo "    rm -f $ROOT/.done/03_afni_makefile.done $ROOT/.done/04_afni_libs.done $ROOT/.done/05_afni_bins.done $ROOT/.done/07_targeted_fixes.done $ROOT/.done/08_suma_bins.done $ROOT/.done/09_package.done"
-echo "    bash $0"
-echo
-echo "  rerun targeted fixes + package only:"
-echo "    rm -f $ROOT/.done/07_targeted_fixes.done $ROOT/.done/09_package.done"
 echo "    bash $0"
 echo
 echo "  rerun package only:"

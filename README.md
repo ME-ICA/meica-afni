@@ -282,7 +282,7 @@ Whitepaper: 10.17605/OSF.IO/DN9BM
 
 ## Copyright
 
-Copyright © 2006 EyeThree, Inc.
+Copyright © 2026 EyeThree, Inc.
 
 Developer: Prantik Kundu, PhD
 

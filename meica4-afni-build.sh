@@ -928,6 +928,7 @@ Vecwarp
 align_epi_anat.py
 @Align_Centers
 @auto_tlrc
+@global_parse
 EOF_BINS
 
 : > "$AFNI_OUT/audit/missing_bins.txt"
